@@ -1,0 +1,256 @@
+diff --git a/fast_td3/environments/mujoco_playground_env.py b/fast_td3/environments/mujoco_playground_env.py
+index 7f1d368..6d55e1a 100644
+--- a/fast_td3/environments/mujoco_playground_env.py
++++ b/fast_td3/environments/mujoco_playground_env.py
+@@ -1,10 +1,36 @@
+ from mujoco_playground import registry
+-from mujoco_playground import wrapper_torch
++from .playground_torch_wrapper import PlaygroundTorchWrapper
++from . import playground_torch_wrapper as wrapper_torch  # [projetoRL]
+ 
+ import jax
+ import mujoco
+ 
+ 
++import json
++import os
++
++
++def _default_config(env_name):
++    """[projetoRL] Config padrao com backend de fisica explicito.
++
++    O Playground 0.2.0 usa impl='warp' por padrao, mas o train-jax-ppo usa
++    impl='jax'. Para PPO e FastTD3 rodarem sobre o mesmo simulador, o backend
++    vem de PLAYGROUND_IMPL (padrao 'jax', igual ao train-jax-ppo).
++    """
++    cfg = registry.get_default_config(env_name)
++    cfg.impl = os.environ.get("PLAYGROUND_IMPL", "jax")
++    return cfg
++
++
++def _config_overrides():
++    """[projetoRL] Ajustes extras do ambiente (JSON em PLAYGROUND_CONFIG_OVERRIDES).
++
++    Ex.: '{"njmax": 200}' no terreno acidentado, onde o limite padrao de
++    restricoes estoura no Warp e contatos com o chao sao descartados.
++    """
++    raw = os.environ.get("PLAYGROUND_CONFIG_OVERRIDES")
++    return json.loads(raw) if raw else None
++
+ class PlaygroundEvalEnvWrapper:
+     def __init__(
+         self,
+@@ -85,7 +111,7 @@ def make_env(
+     use_push_randomization=False,
+ ):
+     # Make training environment
+-    train_env_cfg = registry.get_default_config(env_name)
++    train_env_cfg = _default_config(env_name)
+     is_humanoid_task = env_name in [
+         "G1JoystickRoughTerrain",
+         "G1JoystickFlatTerrain",
+@@ -113,8 +139,8 @@ def make_env(
+     randomizer = (
+         registry.get_domain_randomizer(env_name) if use_domain_randomization else None
+     )
+-    raw_env = registry.load(env_name, config=train_env_cfg)
+-    train_env = wrapper_torch.RSLRLBraxWrapper(
++    raw_env = registry.load(env_name, config=train_env_cfg, config_overrides=_config_overrides())
++    train_env = PlaygroundTorchWrapper(  # [projetoRL]
+         raw_env,
+         num_envs,
+         seed,
+@@ -125,11 +151,11 @@ def make_env(
+     )
+ 
+     # Make evaluation environment
+-    eval_env_cfg = registry.get_default_config(env_name)
++    eval_env_cfg = _default_config(env_name)
+     if is_humanoid_task and not use_push_randomization:
+         eval_env_cfg.push_config.enable = False
+         eval_env_cfg.push_config.magnitude_range = [0.0, 0.0]
+-    eval_env = registry.load(env_name, config=eval_env_cfg)
++    eval_env = registry.load(env_name, config=eval_env_cfg, config_overrides=_config_overrides())
+     eval_env = PlaygroundEvalEnvWrapper(
+         eval_env,
+         eval_env_cfg.episode_length,
+@@ -139,11 +165,11 @@ def make_env(
+         device_rank=device_rank,
+     )
+ 
+-    render_env_cfg = registry.get_default_config(env_name)
++    render_env_cfg = _default_config(env_name)
+     if is_humanoid_task and not use_push_randomization:
+         render_env_cfg.push_config.enable = False
+         render_env_cfg.push_config.magnitude_range = [0.0, 0.0]
+-    render_env = registry.load(env_name, config=render_env_cfg)
++    render_env = registry.load(env_name, config=render_env_cfg, config_overrides=_config_overrides())
+     render_env = PlaygroundEvalEnvWrapper(
+         render_env,
+         render_env_cfg.episode_length,
+diff --git a/fast_td3/environments/playground_torch_wrapper.py b/fast_td3/environments/playground_torch_wrapper.py
+new file mode 100644
+index 0000000..ef077d2
+--- /dev/null
++++ b/fast_td3/environments/playground_torch_wrapper.py
+@@ -0,0 +1,123 @@
++"""[projetoRL] Wrapper torch <-> Playground (JAX/MJX) para o FastTD3.
++
++Copia enxuta do `RSLRLBraxWrapper` do fork younggyoseo/mujoco_playground
++(commit 1699a6d). Motivo: o Playground 0.2.0 mudou a API do seu
++`wrapper_torch.RSLRLBraxWrapper` (passou a devolver TensorDict e removeu
++`reset_with_critic_obs`). Mantendo o wrapper aqui, o FastTD3 depende apenas de
++`wrapper.wrap_for_brax_training`, e o mesmo codigo de ambiente (Playground
++0.2.0 + patch envs/patches/playground-raw-obs.patch) e usado pelo PPO e pelo
++FastTD3.
++
++Requer `state.info["raw_obs"]` (obs antes do auto-reset), adicionado pelo patch.
++"""
++
++import functools
++
++import jax
++import torch
++import torch.utils.dlpack as tpack
++from mujoco_playground._src import wrapper
++
++
++def _jax_to_torch(tensor):
++    return tpack.from_dlpack(tensor)
++
++
++def _torch_to_jax(tensor):
++    return jax.dlpack.from_dlpack(tensor)
++
++
++class PlaygroundTorchWrapper:
++    def __init__(
++        self,
++        env,
++        num_actors,
++        seed,
++        episode_length,
++        action_repeat,
++        randomization_fn=None,
++        device_rank=None,
++    ):
++        self.seed = seed
++        self.batch_size = num_actors
++        self.num_envs = num_actors
++
++        self.key = jax.random.PRNGKey(self.seed)
++        if device_rank is not None:
++            gpu_devices = jax.devices("gpu")
++            self.key = jax.device_put(self.key, gpu_devices[device_rank])
++            self.device = f"cuda:{device_rank}"
++
++        key_reset, key_randomization = jax.random.split(self.key)
++        self.key_reset = jax.random.split(key_reset, self.batch_size)
++
++        if randomization_fn is not None:
++            randomization_rng = jax.random.split(key_randomization, self.batch_size)
++            v_randomization_fn = functools.partial(
++                randomization_fn, rng=randomization_rng
++            )
++        else:
++            v_randomization_fn = None
++
++        self.env = wrapper.wrap_for_brax_training(
++            env,
++            episode_length=episode_length,
++            action_repeat=action_repeat,
++            randomization_fn=v_randomization_fn,
++        )
++
++        obs_shape = self.env.env.unwrapped.observation_size
++        if isinstance(obs_shape, dict):
++            self.asymmetric_obs = True
++            self.num_obs = obs_shape["state"]
++            self.num_privileged_obs = obs_shape["privileged_state"]
++        else:
++            self.asymmetric_obs = False
++            self.num_obs = obs_shape
++            self.num_privileged_obs = None
++
++        self.num_actions = self.env.env.unwrapped.action_size
++        self.max_episode_length = episode_length
++
++        self.reset_fn = jax.jit(self.env.reset)
++        self.step_fn = jax.jit(self.env.step)
++        self.env_state = None
++
++    def _split_obs(self, obs_tree):
++        if self.asymmetric_obs:
++            return (
++                _jax_to_torch(obs_tree["state"]),
++                _jax_to_torch(obs_tree["privileged_state"]),
++            )
++        return _jax_to_torch(obs_tree), None
++
++    def step(self, action):
++        action = torch.clip(action, -1.0, 1.0)
++        self.env_state = self.step_fn(self.env_state, _torch_to_jax(action))
++        obs, critic_obs = self._split_obs(self.env_state.obs)
++        reward = _jax_to_torch(self.env_state.reward)
++        done = _jax_to_torch(self.env_state.done)
++        info = self.env_state.info
++
++        raw_obs, raw_critic_obs = self._split_obs(info["raw_obs"])
++        info_ret = {
++            "time_outs": _jax_to_torch(info["truncation"]),
++            "observations": {
++                "critic": critic_obs,
++                "raw": {"obs": raw_obs, "critic_obs": raw_critic_obs},
++            },
++            "log": {
++                k: _jax_to_torch(v).float().mean().item()
++                for k, v in self.env_state.metrics.items()
++            },
++        }
++        return obs, reward, done, info_ret
++
++    def reset(self):
++        self.env_state = self.reset_fn(self.key_reset)
++        obs, _ = self._split_obs(self.env_state.obs)
++        return obs
++
++    def reset_with_critic_obs(self):
++        self.env_state = self.reset_fn(self.key_reset)
++        return self._split_obs(self.env_state.obs)
+diff --git a/fast_td3/fast_td3_utils.py b/fast_td3/fast_td3_utils.py
+index 273ac0e..fd2568d 100644
+--- a/fast_td3/fast_td3_utils.py
++++ b/fast_td3/fast_td3_utils.py
+@@ -749,7 +749,12 @@ class PerTaskRewardNormalizer(nn.Module):
+ 
+ def cpu_state(sd):
+     # detach & move to host without locking the compute stream
+-    return {k: v.detach().to("cpu", non_blocking=True) for k, v in sd.items()}
++    out = {k: v.detach().to("cpu", non_blocking=True) for k, v in sd.items()}
++    # [projetoRL] sem sincronizar, torch.save pode gravar os buffers antes de a
++    # copia assincrona GPU->CPU terminar (checkpoint sai zerado).
++    if torch.cuda.is_available():
++        torch.cuda.synchronize()
++    return out
+ 
+ 
+ def save_params(
+diff --git a/fast_td3/train.py b/fast_td3/train.py
+index 8aa1b32..f740a92 100644
+--- a/fast_td3/train.py
++++ b/fast_td3/train.py
+@@ -44,6 +44,14 @@ from hyperparams import get_args
+ 
+ torch.set_float32_matmul_precision("high")
+ 
++# [projetoRL] Triton 3.6 falha (PassManager::run failed) ao compilar a reducao
++# welford dividida do EmpiricalNormalization em sm_120 (RTX 50xx) para
++# batch >= 1024. Desligar split_reductions contorna o bug.
++if torch.cuda.is_available() and torch.cuda.get_device_capability(0) == (12, 0):
++    import torch._inductor.config as _inductor_config
++
++    _inductor_config.split_reductions = False
++
+ try:
+     import jax.numpy as jnp
+ except ImportError:
